@@ -22,6 +22,7 @@ from typing import Any
 
 import yaml
 from process_bigraph import allocate_core
+from process_bigraph.composite_generator import composite_generator
 from process_bigraph.emitter import RAMEmitter
 
 from viva_tellurium.processes import TelluriumProcess, TelluriumUTCStep, TelluriumSteadyStateStep
@@ -401,3 +402,66 @@ def build_composite(name: str, *, overrides: dict | None = None, core=None):
     # emitter row carries the model's initial values (issue #7).
     seed_initial_stores(state, core)
     return Composite({"state": state}, core=core)
+
+
+# ---------------------------------------------------------------------------
+# Registered demo composite — a runnable model `list_composites` discovers, so a
+# fresh "run something with tellurium" lands instead of a dead end. The
+# @composite_generator side-effect registers it when this module is imported
+# (viva_tellurium/__init__ imports it).
+# ---------------------------------------------------------------------------
+
+# A 3-gene repressilator: P1 -| P2 -| P3 -| P1 (each protein represses the next
+# via a Hill term, with first-order degradation). Sustained oscillations for a
+# sharp enough Hill coefficient — a small, fast, recognizable ODE demo.
+_REPRESSILATOR_ANTIMONY = """\
+model repressilator
+  species P1, P2, P3;
+  P1 = 1; P2 = 0; P3 = 0;
+  vmax = 5; Km = 1; n = 3; d = 1;
+  J1:  -> P1; vmax*Km^n/(Km^n + P3^n);
+  J2:  -> P2; vmax*Km^n/(Km^n + P1^n);
+  J3:  -> P3; vmax*Km^n/(Km^n + P2^n);
+  D1: P1 -> ; d*P1;
+  D2: P2 -> ; d*P2;
+  D3: P3 -> ; d*P3;
+end
+"""
+
+
+def _register_tellurium(core):
+    """core_extensions: register viva-tellurium's types + process classes on
+    whatever core realizes this composite. The workspace's build_core doesn't know
+    TelluriumProcess, so without this a run fails to resolve ``local:TelluriumProcess``."""
+    from viva_tellurium.core import register_workspace_processes
+    from viva_tellurium.types import register_tellurium_types
+
+    register_tellurium_types(core)
+    return register_workspace_processes(core)
+
+
+@composite_generator(
+    name="repressilator",
+    description=(
+        "A 3-gene repressilator ODE (viva-tellurium / RoadRunner): three proteins "
+        "P1, P2, P3 repress each other in a cycle, producing sustained oscillations. "
+        "A small, fast, runnable demo of the Tellurium engine — run it and plot the "
+        "three proteins over time. Raise `hill_n` for sharper switching; near 1 the "
+        "oscillation damps toward a steady state."
+    ),
+    default_n_steps=60,
+    parameters={
+        "hill_n": {"type": "number", "default": 3.0,
+                   "description": "Hill coefficient of the repression (switching sharpness); "
+                                  "near 1 the oscillation damps to a steady state"},
+        "vmax": {"type": "number", "default": 5.0, "description": "maximum protein synthesis rate"},
+    },
+    core_extensions=[_register_tellurium],
+)
+def repressilator(core=None, hill_n=3.0, vmax=5.0):
+    """The repressilator demo composite (varies `hill_n` / `vmax` at run time)."""
+    return make_tellurium_document(
+        _REPRESSILATOR_ANTIMONY, model_format="antimony",
+        parameter_overrides={"n": float(hill_n), "vmax": float(vmax)},
+        interval=1.0,
+    )

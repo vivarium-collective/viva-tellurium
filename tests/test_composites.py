@@ -113,3 +113,37 @@ def test_roundtrip_species_conservation(core):
     stores = sim.state['stores']
     total = _dsp(stores['species'])['S1'] + _dsp(stores['species'])['S2']
     assert total == pytest.approx(10.0, rel=1e-3)
+
+
+def test_repressilator_demo_registers_builds_and_runs():
+    # The registered demo composite list_composites discovers, so a fresh
+    # "run something with tellurium" lands instead of a dead end (§2.4 / §F8).
+    import viva_tellurium.composites as C
+    from viva_tellurium.core import build_core
+    from process_bigraph.composite_generator import _REGISTRY, discover_generators
+
+    if not _REGISTRY:
+        discover_generators()
+    assert any("repressilator" in k for k in _REGISTRY)
+
+    comp = Composite({"state": C.repressilator(hill_n=3.0)},
+                     core=build_core())
+    comp.run(5)
+    sp = _np.atleast_1d(comp.state["stores"]["species"])
+    assert len(sp) == 3  # three proteins P1, P2, P3
+    assert not _np.allclose(sp, [1.0, 0.0, 0.0])  # the ODE integrated off the initial state
+
+
+def test_repressilator_hill_n_is_a_runtime_parameter():
+    # hill_n is a run_simulation override (serves the report's "rerun with Hill
+    # coefficient 1 and compare" acceptance prompt): a different value changes dynamics.
+    import viva_tellurium.composites as C
+    from viva_tellurium.core import build_core
+
+    def final(hill):
+        comp = Composite({"state": C.repressilator(hill_n=hill)},
+                         core=build_core())
+        comp.run(20)
+        return _np.atleast_1d(comp.state["stores"]["species"])
+
+    assert not _np.allclose(final(3.0), final(1.0))
