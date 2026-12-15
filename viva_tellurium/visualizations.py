@@ -12,6 +12,8 @@ See viva_superpowers.visualization for the base-class contract.
 """
 from __future__ import annotations
 
+import json
+
 from viva_superpowers.visualization import Visualization
 
 
@@ -26,6 +28,11 @@ class SpeciesTimeSeriesPlots(Visualization):
 
     config_schema = {
         'title': {'_type': 'string', '_default': 'Tellurium species trajectories'},
+        # Labels for the bulk species Array leaf (ordered by
+        # getFloatingSpeciesIds), used to name the unnamed array samples in
+        # accumulate(). Absent or length-mismatched falls back to S1..Sn; a
+        # legacy map[float] input ignores this (it carries its own names).
+        'species_names': {'_type': 'list[string]', '_default': []},
     }
 
     def __init__(self, *args, **kwargs):
@@ -77,21 +84,27 @@ class SpeciesTimeSeriesPlots(Visualization):
             self.history[sid].append(float(v) if v is not None else 0.0)
 
     def render(self):
+        # Serialize the figure with json.dumps rather than repr()/string
+        # concatenation: it produces valid JSON (repr emits Python list syntax
+        # and non-JSON floats like `nan`/`inf`), and it escapes the title into
+        # the layout instead of interpolating it raw into the script.
         title = (self.config or {}).get('title', 'Tellurium species trajectories')
-        traces = []
-        for sid, ys in self.history.items():
-            traces.append(
-                '{"x":' + repr(self.times) + ',"y":' + repr(ys) +
-                ',"type":"scatter","mode":"lines","name":"' + sid + '"}'
-            )
-        html = (
-            f'<div id="stsp" style="height:380px"></div>'
-            f'<script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>'
-            f'<script>Plotly.newPlot("stsp",[{",".join(traces)}],'
-            f'{{title:"{title}",margin:{{l:55,r:15,t:35,b:40}},'
-            f'xaxis:{{title:"time"}},'
-            f'yaxis:{{title:"concentration"}},'
-            f'legend:{{orientation:"h",y:-0.2}}}},'
-            f'{{responsive:true,displayModeBar:false}});</script>'
+        traces = [
+            {'x': self.times, 'y': ys, 'type': 'scatter',
+             'mode': 'lines', 'name': sid}
+            for sid, ys in self.history.items()
+        ]
+        layout = {
+            'title': title,
+            'margin': {'l': 55, 'r': 15, 't': 35, 'b': 40},
+            'xaxis': {'title': 'time'},
+            'yaxis': {'title': 'concentration'},
+            'legend': {'orientation': 'h', 'y': -0.2},
+        }
+        config = {'responsive': True, 'displayModeBar': False}
+        return (
+            '<div id="stsp" style="height:380px"></div>'
+            '<script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>'
+            f'<script>Plotly.newPlot("stsp",{json.dumps(traces)},'
+            f'{json.dumps(layout)},{json.dumps(config)});</script>'
         )
-        return html
