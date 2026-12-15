@@ -61,6 +61,25 @@ def _load_roadrunner(model_source, model_format='antimony', model_file=''):
     return te.loada(model_source)
 
 
+def _apply_integrator_config(rr, cfg):
+    """Select and configure roadrunner's integrator from the shared config keys.
+
+    Reads ``integrator`` / ``absolute_tolerance`` / ``relative_tolerance`` /
+    ``seed`` and applies them to ``rr``. Every model (re)load path — the
+    Process's ``_build`` and ``_reload_from_sbml`` and the Step's
+    ``_initialize_roadrunner`` — calls this one function, so integrator
+    selection, tolerances, and seeding can never drift between them.
+    """
+    integrator = cfg.get('integrator', 'cvode')
+    if integrator and integrator != 'cvode':
+        rr.setIntegrator(integrator)
+    if integrator == 'cvode':
+        rr.integrator.absolute_tolerance = cfg['absolute_tolerance']
+        rr.integrator.relative_tolerance = cfg['relative_tolerance']
+    if cfg['seed'] >= 0 and hasattr(rr.integrator, 'seed'):
+        rr.integrator.seed = int(cfg['seed'])
+
+
 class TelluriumProcess(Process):
     """Bridge Process wrapping a Tellurium / libroadrunner SBML simulation.
 
@@ -338,35 +357,8 @@ class TelluriumProcess(Process):
         for pid, val in cfg['parameter_overrides'].items():
             self._rr[pid] = float(val)
 
-        # Integrator selection
-        integrator = cfg['integrator']
-        if integrator and integrator != 'cvode':
-            self._rr.setIntegrator(integrator)
-        if integrator == 'cvode':
-            self._rr.integrator.absolute_tolerance = cfg['absolute_tolerance']
-            self._rr.integrator.relative_tolerance = cfg['relative_tolerance']
-        if cfg['seed'] >= 0 and hasattr(self._rr.integrator, 'seed'):
-            self._rr.integrator.seed = int(cfg['seed'])
-
-        # Cache identifiers
-        self._species_ids = list(self._rr.getFloatingSpeciesIds())
-        self._reaction_ids = list(self._rr.getReactionIds())
-        self._parameter_ids = list(self._rr.getGlobalParameterIds())
-        self._rate_rule_ids = list(self._rr.getRateRuleIds())
-
-        # Settable-species subset (coupled mode). With conserved-moiety
-        # analysis on, the dependent floating species are slaved to their
-        # conservation law at runtime and must NOT be written back — so the
-        # settable subset is getIndependentFloatingSpeciesIds. Otherwise every
-        # floating species is settable.
-        if cfg.get('conserved_moiety_analysis'):
-            indep = set(self._rr.getIndependentFloatingSpeciesIds())
-            self._settable_ids = [s for s in self._species_ids if s in indep]
-        else:
-            self._settable_ids = list(self._species_ids)
-        index_of = {sid: i for i, sid in enumerate(self._species_ids)}
-        self._settable_idx = np.array(
-            [index_of[s] for s in self._settable_ids], dtype=np.int32)
+        _apply_integrator_config(self._rr, cfg)
+        self._cache_ids_and_settable()
 
         if cfg['reset_on_init']:
             # Reset AFTER caching IDs; preserve override values by re-applying
@@ -375,6 +367,36 @@ class TelluriumProcess(Process):
                 self._rr[sid] = float(val)
             for pid, val in cfg['parameter_overrides'].items():
                 self._rr[pid] = float(val)
+
+    def _cache_ids_and_settable(self):
+        """Cache id lists + the coupled-mode settable-species subset from the
+        freshly-loaded ``self._rr``.
+
+        Shared by ``_build`` (config-model load) and ``_reload_from_sbml``
+        (model_in reload) so the two never derive the caches differently.
+        Assumes ``conservedMoietyAnalysis`` is already toggled, since it changes
+        which floating species are reported independent vs dependent.
+
+        Settable-species subset (coupled mode): with conserved-moiety analysis
+        on, the dependent floating species are slaved to their conservation law
+        at runtime and must NOT be written back — so the settable subset is
+        getIndependentFloatingSpeciesIds. Otherwise every floating species is
+        settable.
+        """
+        cfg = self.config
+        self._species_ids = list(self._rr.getFloatingSpeciesIds())
+        self._reaction_ids = list(self._rr.getReactionIds())
+        self._parameter_ids = list(self._rr.getGlobalParameterIds())
+        self._rate_rule_ids = list(self._rr.getRateRuleIds())
+
+        if cfg.get('conserved_moiety_analysis'):
+            indep = set(self._rr.getIndependentFloatingSpeciesIds())
+            self._settable_ids = [s for s in self._species_ids if s in indep]
+        else:
+            self._settable_ids = list(self._species_ids)
+        index_of = {sid: i for i, sid in enumerate(self._species_ids)}
+        self._settable_idx = np.array(
+            [index_of[s] for s in self._settable_ids], dtype=np.int32)
 
     def _read_state(self):
         rr = self._rr
@@ -507,31 +529,13 @@ class TelluriumProcess(Process):
         cfg = self.config
         self._rr = _load_roadrunner(sbml_text, model_format='sbml')
 
+        # Conserved-moiety analysis must be toggled before caching ids /
+        # settable subsets (it changes which species are independent).
         if cfg.get('conserved_moiety_analysis'):
             self._rr.conservedMoietyAnalysis = True
 
-        integrator = cfg['integrator']
-        if integrator and integrator != 'cvode':
-            self._rr.setIntegrator(integrator)
-        if integrator == 'cvode':
-            self._rr.integrator.absolute_tolerance = cfg['absolute_tolerance']
-            self._rr.integrator.relative_tolerance = cfg['relative_tolerance']
-        if cfg['seed'] >= 0 and hasattr(self._rr.integrator, 'seed'):
-            self._rr.integrator.seed = int(cfg['seed'])
-
-        self._species_ids = list(self._rr.getFloatingSpeciesIds())
-        self._reaction_ids = list(self._rr.getReactionIds())
-        self._parameter_ids = list(self._rr.getGlobalParameterIds())
-        self._rate_rule_ids = list(self._rr.getRateRuleIds())
-
-        if cfg.get('conserved_moiety_analysis'):
-            indep = set(self._rr.getIndependentFloatingSpeciesIds())
-            self._settable_ids = [s for s in self._species_ids if s in indep]
-        else:
-            self._settable_ids = list(self._species_ids)
-        index_of = {sid: i for i, sid in enumerate(self._species_ids)}
-        self._settable_idx = np.array(
-            [index_of[s] for s in self._settable_ids], dtype=np.int32)
+        _apply_integrator_config(self._rr, cfg)
+        self._cache_ids_and_settable()
 
     def _as_species_array(self, incoming):
         """Coerce species input to an ordered array; tolerate a dict port
@@ -698,15 +702,7 @@ class BaseTelluriumStep(Step):
             for pid, val in cfg.get('parameter_overrides', {}).items():
                 self._rr[pid] = float(val)
 
-        # Integrator selection
-        integrator = cfg.get('integrator', 'cvode')
-        if integrator and integrator != 'cvode':
-            self._rr.setIntegrator(integrator)
-        if integrator == 'cvode':
-            self._rr.integrator.absolute_tolerance = cfg['absolute_tolerance']
-            self._rr.integrator.relative_tolerance = cfg['relative_tolerance']
-        if cfg['seed'] >= 0 and hasattr(self._rr.integrator, 'seed'):
-            self._rr.integrator.seed = int(cfg['seed'])
+        _apply_integrator_config(self._rr, cfg)
 
     def _initialize_for_update(self, state):
         """Honor the ``model_in`` input port at the start of a Step update():
