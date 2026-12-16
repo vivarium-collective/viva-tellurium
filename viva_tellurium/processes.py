@@ -1137,3 +1137,109 @@ class TelluriumFullReportUTCStep(UniformTimeCourseStep):
         columns = species + reactions
         values = [row[1:] for row in data]
         return time_list, columns, values
+
+
+# ============================================================================
+# Full-trajectory runner + composable Step
+#
+# A reusable "run an SBML model to a uniform time course" runner, and a
+# process-bigraph Step that wraps it so an SBML engine run executes INSIDE a
+# Composite (and the composite's timing profile sees it). Reports species as
+# concentrations (``[S]``), applies parameter overrides by SBML id, validates
+# observables, and uses a uniform n-point grid including t=0 — the behavior a
+# contract layer (e.g. inflect-sim-core) previously carried as a local runner.
+# ============================================================================
+
+
+def _traj_species(rr) -> set:
+    return set(rr.model.getFloatingSpeciesIds()) | set(rr.model.getBoundarySpeciesIds())
+
+
+def _traj_apply_parameters(rr, parameters) -> None:
+    """Apply ``parameters`` to a RoadRunner model by SBML id. A species id sets its
+    concentration (the quantity reported for a species; a bare species id is the amount);
+    any other id (parameter, compartment) sets its value. Non-species go first, so a
+    species concentration is taken in the compartment size being set. An unknown id, or
+    one an assignment rule defines, is a ``ValueError``."""
+    species = _traj_species(rr)
+    for k, v in sorted((parameters or {}).items(), key=lambda kv: kv[0] in species):
+        try:
+            rr.setValue(f"[{k}]" if k in species else k, float(v))
+        except RuntimeError as e:
+            raise ValueError(f"cannot set parameter {k!r}: {e}") from e
+
+
+def run_trajectory(sbml: str, *, duration: float, n_points: int,
+                   observables=None, parameters=None,
+                   rel_tol: float = 1e-6, abs_tol: float = 1e-10):
+    """Run an SBML model to a uniform time course via roadrunner.
+
+    Returns ``(results, wall_s)`` where ``results`` is
+    ``{"time": [...], <observable>: [...]}`` with species reported as
+    concentrations. ``duration`` is the end time, ``n_points`` the number of
+    output points (>= 2, including t=0). An unreadable model, or an unknown
+    observable or parameter id, raises ``ValueError``.
+    """
+    import time as _time
+    import roadrunner
+
+    try:
+        rr = roadrunner.RoadRunner(sbml)
+    except RuntimeError as e:   # unreadable or invalid SBML
+        raise ValueError(f"tellurium could not load the model: {e}") from e
+    rr.getIntegrator().setValue("relative_tolerance", rel_tol)
+    rr.getIntegrator().setValue("absolute_tolerance", abs_tol)
+    rr.reset()
+    _traj_apply_parameters(rr, parameters)
+    obs = list(observables or [])
+    for k in obs:   # an unknown id is the caller's mistake, not a failed run
+        try:
+            rr.getValue(k)
+        except RuntimeError as e:
+            raise ValueError(f"tellurium: the model has no {k!r} to report ({e})") from e
+    species = _traj_species(rr)
+    sel = ["time"] + [f"[{k}]" if k in species else k for k in obs]
+    n = max(2, int(n_points))
+    t0 = _time.perf_counter()
+    arr = np.array(rr.simulate(0, float(duration), n, sel))
+    wall = _time.perf_counter() - t0
+    results = {"time": arr[:, 0].tolist()}
+    for i, k in enumerate(obs, start=1):
+        results[k] = arr[:, i].tolist()
+    return results, wall
+
+
+class TelluriumTrajectoryStep(Step):
+    """Run a full SBML trajectory in ONE firing and emit it, so an engine run
+    executes inside a process-bigraph Composite (where the composite's
+    ``timing_summary()`` can see it). Wraps :func:`run_trajectory`.
+
+    Config: ``model_source`` (SBML), ``duration`` (end time), ``n_points``
+    (uniform grid incl. t=0), ``observables`` (ids to report), ``parameters``
+    (overrides by SBML id). Output ``result`` =
+    ``{"results": {"time": [...], <obs>: [...]}, "wall": <seconds>}``.
+    """
+
+    config_schema = {
+        "model_source": "string",
+        "duration": "float",
+        "n_points": "integer",
+        "observables": "list[string]",
+        "parameters": "tree",
+    }
+
+    def inputs(self):
+        return {}
+
+    def outputs(self):
+        return {"result": "tree"}
+
+    def update(self, state):
+        c = self.config
+        results, wall = run_trajectory(
+            c["model_source"], duration=float(c["duration"]),
+            n_points=int(c["n_points"]),
+            observables=list(c.get("observables") or []),
+            parameters=dict(c.get("parameters") or {}),
+        )
+        return {"result": {"results": results, "wall": float(wall)}}
