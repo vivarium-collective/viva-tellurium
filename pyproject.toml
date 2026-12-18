@@ -13,7 +13,7 @@ dependencies = [
     "process-bigraph>=1.8.5",
     "bigraph-schema",
     # Shared uniform-time-course / steady-state Step contract.
-    "engine-core @ git+https://github.com/vivarium-collective/engine-core.git@main",
+    "viva-engine-core>=0.2.0",
     "tellurium>=2.2",
     "libroadrunner>=2.11.0",
     "numpy",
