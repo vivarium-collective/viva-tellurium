@@ -1171,7 +1171,8 @@ def _traj_apply_parameters(rr, parameters) -> None:
 
 def run_trajectory(sbml: str, *, duration: float, n_points: int,
                    observables=None, parameters=None,
-                   rel_tol: float = 1e-6, abs_tol: float = 1e-10):
+                   rel_tol: float = 1e-6, abs_tol: float = 1e-10,
+                   max_steps: int | None = None, integrator: str = "cvode"):
     """Run an SBML model to a uniform time course via roadrunner.
 
     Returns ``(results, wall_s)`` where ``results`` is
@@ -1179,6 +1180,20 @@ def run_trajectory(sbml: str, *, duration: float, n_points: int,
     concentrations. ``duration`` is the end time, ``n_points`` the number of
     output points (>= 2, including t=0). An unreadable model, or an unknown
     observable or parameter id, raises ``ValueError``.
+
+    Solver settings (all with behaviour-preserving defaults, so an omitted
+    argument reproduces the previous fixed configuration):
+
+    - ``integrator``: roadrunner integrator name (``'cvode'`` deterministic,
+      the default; e.g. ``'gillespie'`` for stochastic SSA).
+    - ``rel_tol`` / ``abs_tol``: CVODE relative / absolute tolerance.
+    - ``max_steps``: CVODE ``maximum_num_steps`` between output points. ``None``
+      (the default) leaves roadrunner's own default (20000) untouched. Raise it
+      for a stiff model whose integrator gives up with a "maximum number of
+      steps" error between points.
+
+    The tolerance and ``max_steps`` knobs apply to CVODE only; for a non-CVODE
+    integrator they are skipped (they are not its settings).
     """
     import time as _time
     import roadrunner
@@ -1187,8 +1202,14 @@ def run_trajectory(sbml: str, *, duration: float, n_points: int,
         rr = roadrunner.RoadRunner(sbml)
     except RuntimeError as e:   # unreadable or invalid SBML
         raise ValueError(f"tellurium could not load the model: {e}") from e
-    rr.getIntegrator().setValue("relative_tolerance", rel_tol)
-    rr.getIntegrator().setValue("absolute_tolerance", abs_tol)
+    if integrator and integrator != "cvode":
+        rr.setIntegrator(integrator)
+    if (integrator or "cvode") == "cvode":
+        ig = rr.getIntegrator()
+        ig.setValue("relative_tolerance", rel_tol)
+        ig.setValue("absolute_tolerance", abs_tol)
+        if max_steps is not None:
+            ig.setValue("maximum_num_steps", int(max_steps))
     rr.reset()
     _traj_apply_parameters(rr, parameters)
     obs = list(observables or [])
@@ -1216,7 +1237,10 @@ class TelluriumTrajectoryStep(Step):
 
     Config: ``model_source`` (SBML), ``duration`` (end time), ``n_points``
     (uniform grid incl. t=0), ``observables`` (ids to report), ``parameters``
-    (overrides by SBML id). Output ``result`` =
+    (overrides by SBML id). Solver settings (behaviour-preserving defaults):
+    ``integrator`` (``'cvode'``), ``relative_tolerance`` / ``absolute_tolerance``
+    (CVODE tolerances), ``max_steps`` (CVODE ``maximum_num_steps``; ``-1`` leaves
+    roadrunner's default). Output ``result`` =
     ``{"results": {"time": [...], <obs>: [...]}, "wall": <seconds>}``.
     """
 
@@ -1226,6 +1250,13 @@ class TelluriumTrajectoryStep(Step):
         "n_points": "integer",
         "observables": "list[string]",
         "parameters": "tree",
+        # Solver knobs. Defaults reproduce the previous fixed configuration, so a
+        # config that omits them runs exactly as before. max_steps uses -1 (not a
+        # maybe[int]) to mean "leave roadrunner's default" — a schema-friendly scalar.
+        "integrator": {"_type": "string", "_default": "cvode"},
+        "relative_tolerance": {"_type": "float", "_default": 1e-6},
+        "absolute_tolerance": {"_type": "float", "_default": 1e-10},
+        "max_steps": {"_type": "integer", "_default": -1},
     }
 
     def inputs(self):
@@ -1236,10 +1267,15 @@ class TelluriumTrajectoryStep(Step):
 
     def update(self, state):
         c = self.config
+        max_steps = int(c.get("max_steps", -1))
         results, wall = run_trajectory(
             c["model_source"], duration=float(c["duration"]),
             n_points=int(c["n_points"]),
             observables=list(c.get("observables") or []),
             parameters=dict(c.get("parameters") or {}),
+            rel_tol=float(c.get("relative_tolerance", 1e-6)),
+            abs_tol=float(c.get("absolute_tolerance", 1e-10)),
+            max_steps=(None if max_steps < 0 else max_steps),
+            integrator=c.get("integrator", "cvode") or "cvode",
         )
         return {"result": {"results": results, "wall": float(wall)}}
